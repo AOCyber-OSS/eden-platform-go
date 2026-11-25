@@ -55,6 +55,25 @@ const JWTType = "identity-context+jwt"
 // whichever consumer has not been widened yet.
 const Version = 1
 
+// ActorVersion is the schema version of a context that carries an actor: a
+// Claims with Act set. Version stays what this package stamps on every other
+// context.
+//
+// It is a version of its own, rather than an optional claim slipped into the
+// existing ones, because of what an old consumer does with a claim it has not
+// learned: it ignores it. A context naming an administrator acting as a user,
+// read by such a consumer, becomes the user acting alone — the exact misreading
+// the claim exists to prevent. ActorVersion is higher than every version emitted
+// without an actor (1 by this package, 2 by AOID), so a consumer that has not
+// learned the claim refuses the context on its version instead, through the
+// same ErrUnsupportedVersion path as any other schema it was not built to read.
+//
+// A consumer opts in by listing ActorVersion in its VersionSet.
+// DefaultVersionSet never includes it. The number is reserved across the
+// platform: AOID must not reuse 3 for another meaning, so its next schema
+// version is 4.
+const ActorVersion = 3
+
 // Authenticator assurance levels reported in the AAL claim, following the
 // NIST SP 800-63B ladder:
 //
@@ -93,7 +112,52 @@ var (
 	// ErrMissingAssurance reports an absent `aal`. An unstated assurance level
 	// must not be read as an adequate one.
 	ErrMissingAssurance = errors.New("identity: context has no assurance level")
+
+	// ErrActorVersion reports an actor and a schema version that disagree: an
+	// `act` claim at any version other than ActorVersion, or ActorVersion with
+	// no `act`. The version is what makes a consumer that has not learned the
+	// claim refuse the context, so an actor at an older version would reach
+	// exactly the consumers that read it as the subject acting alone; and a
+	// context stamped ActorVersion that names no actor cannot say who is really
+	// acting.
+	ErrActorVersion = errors.New("identity: actor claim and context schema version disagree")
+
+	// ErrMissingActorSubject reports an `act` claim with no `sub`. An actor that
+	// names no principal cannot be audited, and an impersonation nobody can
+	// attribute is the one thing the claim must never produce.
+	ErrMissingActorSubject = errors.New("identity: actor has no subject")
+
+	// ErrSelfActor reports an actor equal to the subject. A principal acting as
+	// itself is an ordinary context; stamping it as an actor context would mark
+	// the record as an impersonation that never happened.
+	ErrSelfActor = errors.New("identity: actor is the subject")
+
+	// ErrActorChain reports an actor that carries an actor of its own. One hop
+	// is accepted, never a chain; see Actor.
+	ErrActorChain = errors.New("identity: actor chains are not accepted")
 )
+
+// Actor names the principal really acting when a context names another
+// subject: the `act` claim of RFC 8693, section 4.1. An administrator acting as
+// a user yields a context whose subject is the user and whose actor is the
+// administrator, so authorization follows the user while the audit record can
+// still name who did it.
+//
+// The JSON tags are frozen with the rest of the claim set.
+type Actor struct {
+	// Subject names the acting principal. Required, and never equal to the
+	// subject of the context that carries it.
+	Subject string `json:"sub"`
+
+	// Act is decoded only so that Validate can refuse it. RFC 8693 lets an
+	// actor carry its own actor, building a delegation chain; this package
+	// accepts exactly one hop, because every further hop is one more identity
+	// an authorization decision would have to weigh and an audit record would
+	// have to name, and no consumer does either. Decoding the nested claim
+	// instead of ignoring it is what turns a chain into a refusal rather than a
+	// silent truncation to its first link.
+	Act *Actor `json:"act,omitempty"`
+}
 
 // Claims is the identity-context claim set.
 //
@@ -101,7 +165,8 @@ var (
 // by key name against their own copy of the schema, so a renamed tag is a
 // silent desync: it does not fail to compile, it fails to authorize. Adding a
 // claim is a schema change that goes through Version and VersionSet, not a
-// field appended in passing.
+// field appended in passing — Act, the one claim added since, travels at
+// ActorVersion for exactly that reason.
 type Claims struct {
 	// RegisteredClaims supplies the standard `iss`, `sub`, `iat`, `exp` and
 	// `jti` claims. `sub` names the authenticated principal; `iss` identifies
@@ -136,6 +201,21 @@ type Claims struct {
 	// gates on it — it generally cannot, because it never sees the upstream
 	// credential. An absent value is not an error.
 	TokRef string `json:"tok_ref"`
+
+	// Act names who is really acting when that is not the subject — an
+	// administrator acting as a user, for instance. Nil in an ordinary
+	// context, and optional on purpose: omitempty keeps every context without
+	// an actor byte-identical to one minted before the claim existed, so
+	// nothing that never impersonates anyone sees a change on the wire.
+	//
+	// A context carrying Act is stamped ActorVersion and is refused by every
+	// consumer that has not opted in to that version; see ActorVersion for why
+	// the claim travels at a version of its own. Issuer.Issue never sets it:
+	// authenticating a credential establishes one principal, the subject, and a
+	// context naming a second one is minted deliberately, through
+	// MintInput.Actor, by a caller that has separately decided the actor may act
+	// as the subject.
+	Act *Actor `json:"act,omitempty"`
 }
 
 // Claims is usable directly with jwt.NewWithClaims and jwt.ParseWithClaims.
@@ -204,6 +284,12 @@ func (s VersionSet) Versions() []int {
 // deliberately does not satisfy jwt.ClaimsValidator: the set is per-consumer
 // configuration and must not be smuggled in as package state.
 //
+// An actor, when present, must arrive at ActorVersion and name a principal
+// other than the subject, with no actor of its own; ActorVersion must not
+// arrive without one. These run after the version and the required claims, so
+// a consumer that has not opted in to ActorVersion refuses an actor context on
+// its version before any of them is reached.
+//
 // TokRef is never validated. It is a correlation handle, not a credential.
 func (c *Claims) Validate(accepted VersionSet) error {
 	if !accepted.Accepts(c.CtxVer) {
@@ -217,6 +303,32 @@ func (c *Claims) Validate(accepted VersionSet) error {
 	}
 	if c.AAL == "" {
 		return ErrMissingAssurance
+	}
+	if c.Act == nil {
+		if c.CtxVer == ActorVersion {
+			return fmt.Errorf("%w: ctx_ver %d names no actor", ErrActorVersion, c.CtxVer)
+		}
+		return nil
+	}
+	if c.CtxVer != ActorVersion {
+		return fmt.Errorf("%w: actor at ctx_ver %d, want %d", ErrActorVersion, c.CtxVer, ActorVersion)
+	}
+	return validateActor(c.Subject, c.Act)
+}
+
+// validateActor applies the rules an actor is held to, wherever it is checked:
+// it names a principal, that principal is not the subject, and it carries no
+// actor of its own. The minter and Validate both call it, so the rule a minted
+// context is held to and the rule a verifier applies are one rule.
+func validateActor(subject string, act *Actor) error {
+	if act.Subject == "" {
+		return ErrMissingActorSubject
+	}
+	if act.Subject == subject {
+		return ErrSelfActor
+	}
+	if act.Act != nil {
+		return ErrActorChain
 	}
 	return nil
 }

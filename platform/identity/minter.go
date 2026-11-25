@@ -118,6 +118,19 @@ type MintInput struct {
 	// Mint rejects anything that is not a TokRef-shaped handle. For logging
 	// and forensics only — it is not a credential and nothing may gate on it.
 	TokenRef string
+
+	// Actor is the subject of the principal really acting, when that is not
+	// Subject: an administrator acting as a user names the user in Subject and
+	// itself here. Empty for an ordinary context, which is minted exactly as it
+	// was before the claim existed.
+	//
+	// When set, the context carries `act` {sub: Actor} and is stamped
+	// ActorVersion rather than Version, so only a consumer that has opted in to
+	// actor contexts accepts it (see ActorVersion). An Actor equal to Subject is
+	// refused with ErrSelfActor. Whether the actor may act as the subject at all
+	// is the caller's decision, made before this is set; Issuer.Issue never sets
+	// it.
+	Actor string
 }
 
 // MinterOption adjusts a Minter at construction. Options are applied before
@@ -282,6 +295,20 @@ func (m *Minter) contextClaims(in MintInput) (*Claims, error) {
 			ErrMalformedTokenRef, tokenRefWidth, len(in.TokenRef))
 	}
 
+	// An actor changes the schema version along with the claim: the version is
+	// what makes a consumer that has not learned the claim refuse the context
+	// rather than read it as the subject acting alone. The actor is held to the
+	// same rule a verifier applies, through the same function.
+	var act *Actor
+	ctxVer := Version
+	if in.Actor != "" {
+		act = &Actor{Subject: in.Actor}
+		if err := validateActor(in.Subject, act); err != nil {
+			return nil, fmt.Errorf("identity: mint: %w", err)
+		}
+		ctxVer = ActorVersion
+	}
+
 	// Copied rather than referenced: the token is a snapshot of what the
 	// caller asserted at this instant, and a later mutation of the caller's
 	// slice must not appear to have been part of it. The copy is non-nil even
@@ -301,15 +328,18 @@ func (m *Minter) contextClaims(in MintInput) (*Claims, error) {
 		Tenant:       in.Tenant,
 		Entitlements: entitlements,
 		AAL:          in.Assurance,
-		CtxVer:       Version,
+		CtxVer:       ctxVer,
 		TokRef:       in.TokenRef,
+		Act:          act,
 	}
 
 	// The minter holds itself to the rules it expects a consumer to apply, so
 	// it cannot emit a context that its own verifier would reject. This is
 	// unreachable given the checks above; it is here so that it stays
-	// unreachable as both sides change.
-	if err := claims.Validate(DefaultVersionSet()); err != nil {
+	// unreachable as both sides change. The set is exactly the two versions
+	// this minter emits, built here rather than held as package state, so it
+	// can accept nothing the minter does not produce.
+	if err := claims.Validate(NewVersionSet(Version, ActorVersion)); err != nil {
 		return nil, fmt.Errorf("identity: mint: refusing to mint an unvalidatable context: %w", err)
 	}
 	return claims, nil

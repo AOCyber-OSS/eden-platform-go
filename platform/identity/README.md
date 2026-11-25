@@ -29,6 +29,7 @@ compiles cleanly on both sides and then fails to authorize in production.
 | `aal`     | `AAL`          | Assurance level actually achieved: `AAL1`, `AAL2`, `AAL3`.      | yes      |
 | `ctx_ver` | `CtxVer`       | Schema version of this claim set.                               | yes      |
 | `tok_ref` | `TokRef`       | Truncated digest of an upstream credential, for log correlation. Carries **no** `omitempty` — always on the wire, empty when unset. | no |
+| `act`     | `Act`          | The principal really acting (`{"sub": ...}`, RFC 8693). Carries `omitempty` — absent from every ordinary context. Only at `ctx_ver` 3; see [Actor (impersonation) contexts](#actor-impersonation-contexts). | no |
 
 The `jti` / `tok_ref` asymmetry is deliberate and part of the contract: an
 absent token id is absent, an unset correlation handle is present and empty.
@@ -46,7 +47,8 @@ compared against a secret, and no decision is gated on it.
 These are two different things and conflating them is how the copies drifted.
 
 - **Emitted**: `Version` is the version this package stamps on what it mints. It
-  is `1`.
+  is `1`. The one exception is a context carrying an actor, stamped
+  `ActorVersion` (`3`); see [Actor (impersonation) contexts](#actor-impersonation-contexts).
 - **Accepted**: `VersionSet` is what a *verifier* will take. `DefaultVersionSet()`
   is `{1}` — deliberately the strictest, so a consumer never silently accepts a
   schema it was not built to read.
@@ -165,6 +167,61 @@ before and after are byte-compatible and the same tokens verify either way.
 The one thing worth checking during adoption is the accepted version set:
 `DefaultVersionSet()` is `{1}`, so a consumer that had been accepting more than
 that must say so explicitly with `WithAcceptedVersions`.
+
+## Actor (impersonation) contexts
+
+A context can say "this subject, acted on by that actor": an administrator
+acting as a user produces a context whose `sub` is the user and whose `act` is
+`{"sub": "<the administrator>"}` (the `act` claim of RFC 8693, section 4.1).
+Authorization follows the subject; an audit record can still name who did it.
+
+```go
+token, err := minter.Mint(identity.MintInput{
+    Subject:   targetUser,
+    Tenant:    tenant,
+    Assurance: assurance, // as always: never above what was actually achieved
+    Actor:     admin,
+})
+```
+
+**It travels at its own schema version.** A context carrying `act` is stamped
+`ctx_ver` `ActorVersion` (3), not `Version`. A consumer that has not learned the
+claim would otherwise ignore it and read the context as the subject acting alone,
+which is the one misreading the claim exists to prevent. At version 3 that
+consumer refuses it instead, on its version, like any schema it was not built to
+read. Every consumer accepting `{1}` or `{1, 2}` therefore refuses actor contexts
+until it opts in:
+
+```go
+v, err := identity.NewVerifier(trusted,
+    identity.WithAcceptedVersions(identity.NewVersionSet(1, identity.ActorVersion)))
+```
+
+`DefaultVersionSet()` never includes `ActorVersion`. Version 3 is reserved
+across the platform: an issuer's next ordinary schema version is 4, never 3.
+
+**What `Validate` refuses**, each with its own sentinel:
+
+- `act` at any version other than `ActorVersion`, and `ActorVersion` with no
+  `act` — `ErrActorVersion`;
+- an actor with no `sub` — `ErrMissingActorSubject`;
+- an actor equal to the subject — `ErrSelfActor` (acting as yourself is an
+  ordinary context);
+- an actor that carries its own `act` — `ErrActorChain`. RFC 8693 allows a
+  delegation chain; this package accepts one hop, and decodes the nested claim
+  only so a chain is refused rather than silently cut to its first link.
+
+The minter holds an actor to the same rule through the same function, so
+`MintInput.Actor == MintInput.Subject` is `ErrSelfActor` and no token.
+
+**`Issuer.Issue` never sets an actor.** Authenticating a credential establishes
+one principal. A context naming a second one is minted on purpose, through
+`MintInput.Actor`, by a caller that has separately decided the actor may act as
+the subject: who may impersonate whom is that caller's policy, not this
+package's.
+
+A context without an actor is byte-identical to one minted before the claim
+existed: `act` carries `omitempty`, and every other key and value is unchanged.
 
 ## Acting as an issuer
 
