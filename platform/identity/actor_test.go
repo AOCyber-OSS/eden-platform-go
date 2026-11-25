@@ -193,7 +193,9 @@ func TestActor175_MintAndVerify(t *testing.T) {
 		var cause error
 		v := newTestVerifier(t, trustedSet(fixture), WithRejectionLogger(func(err error) { cause = err }))
 
-		wantRejected(t, v, token, "an act context, default versions")
+		// wantRejected asserts the opaque ErrInvalidContext; the reason is read
+		// from the rejection logger, where the verifier reports it.
+		_ = wantRejected(t, v, token, "an act context, default versions")
 		if !errors.Is(cause, ErrUnsupportedVersion) {
 			t.Errorf("rejection cause = %v, want errors.Is(cause, ErrUnsupportedVersion)", cause)
 		}
