@@ -73,9 +73,18 @@ type fakePKCEOP struct {
 	// claim; newFakePKCEOP defaults it to true (#96).
 	emailVerified any
 
+	// requiredSecret, when set, makes /token behave like a real IdP: a client
+	// that does not present exactly this secret gets 401 invalid_client (#741).
+	// Empty keeps the historical behavior of accepting any secret.
+	requiredSecret string
+
 	mu             sync.Mutex
 	lastTokenForm  url.Values // the form posted to /token by the most recent Exchange
 	tokenCallCount int
+	// presentedSecrets is every client secret /token was shown, from the
+	// Authorization header (client_secret_basic) and from the form
+	// (client_secret_post), in arrival order (#741).
+	presentedSecrets []string
 }
 
 func newFakePKCEOP(t *testing.T, clientID, email, name string) *fakePKCEOP {
@@ -156,7 +165,28 @@ func (op *fakePKCEOP) handleToken(w http.ResponseWriter, r *http.Request) {
 		op.lastTokenForm[k] = append([]string(nil), v...)
 	}
 	op.tokenCallCount++
+	// oauth2 form-encodes the credentials before putting them in the Basic
+	// header (RFC 6749 §2.3.1), so undo that to compare like with like.
+	var presented []string
+	if _, pass, ok := r.BasicAuth(); ok {
+		if p, err := url.QueryUnescape(pass); err == nil {
+			pass = p
+		}
+		presented = append(presented, pass)
+	}
+	if _, ok := r.PostForm["client_secret"]; ok {
+		presented = append(presented, r.PostForm.Get("client_secret"))
+	}
+	op.presentedSecrets = append(op.presentedSecrets, presented...)
+	required := op.requiredSecret
 	op.mu.Unlock()
+
+	if required != "" && (len(presented) != 1 || presented[0] != required) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_client"})
+		return
+	}
 
 	resp := map[string]any{
 		"access_token": "fake-provider-access-token",
@@ -177,6 +207,13 @@ func (op *fakePKCEOP) postedVerifier() string {
 		return ""
 	}
 	return op.lastTokenForm.Get("code_verifier")
+}
+
+// presented returns a copy of every client secret /token has been shown.
+func (op *fakePKCEOP) presented() []string {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	return append([]string(nil), op.presentedSecrets...)
 }
 
 // signIDToken issues a minimal RS256 ID token with aud == op.clientID (the
