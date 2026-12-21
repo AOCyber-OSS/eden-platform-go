@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,6 +101,25 @@ func (s *SSOService) SetHandoffStore(store HandoffStore) {
 type oidcCachedProvider struct {
 	provider *gooidc.Provider
 	config   oauth2.Config
+	// source is oidcConfigSource of the stored config this client was built
+	// from; a lookup whose stored config differs rebuilds the client.
+	source [sha256.Size]byte
+}
+
+// oidcConfigSource fingerprints the stored SSOConfig fields an OIDC client is
+// built from: the resolved issuer, client id, client secret AS STORED (sealed
+// or not) and extra scopes. Each field is length-prefixed so no two configs
+// share a fingerprint by concatenation. Hashing keeps the cache from holding a
+// second copy of the stored secret.
+func oidcConfigSource(issuerURL string, cfg SSOConfig) [sha256.Size]byte {
+	h := sha256.New()
+	fields := append([]string{issuerURL, cfg.ClientID, cfg.ClientSecret}, cfg.ExtraScopes...)
+	for _, f := range fields {
+		fmt.Fprintf(h, "%d:%s|", len(f), f)
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum
 }
 
 // NewSSOService creates a new SSO service. A deployment whose
@@ -800,8 +820,22 @@ func (s *SSOService) issueSSOTokens(ctx context.Context, user User, companyID uu
 func (s *SSOService) getOrCreateOIDCProvider(ctx context.Context, cfg SSOConfig) (*oidcCachedProvider, error) {
 	key := cfg.CompanyID.String() + ":" + cfg.Provider
 
+	// Resolve issuer URL from preset if needed
+	issuerURL := cfg.IssuerURL
+	if issuerURL == "" {
+		if preset, ok := ProviderPresets[cfg.Provider]; ok {
+			issuerURL = preset.IssuerURL
+		}
+	}
+
+	// A cached client is reused only while the stored config it was built
+	// from is unchanged. Keyed on company and provider alone, a secret rotated
+	// through the admin API was never read again: the process kept presenting
+	// the old one until it restarted (#741).
+	source := oidcConfigSource(issuerURL, cfg)
+
 	s.oidcMu.RLock()
-	if cached, ok := s.oidcProviders[key]; ok {
+	if cached, ok := s.oidcProviders[key]; ok && cached.source == source {
 		s.oidcMu.RUnlock()
 		return cached, nil
 	}
@@ -811,16 +845,8 @@ func (s *SSOService) getOrCreateOIDCProvider(ctx context.Context, cfg SSOConfig)
 	defer s.oidcMu.Unlock()
 
 	// Double-check
-	if cached, ok := s.oidcProviders[key]; ok {
+	if cached, ok := s.oidcProviders[key]; ok && cached.source == source {
 		return cached, nil
-	}
-
-	// Resolve issuer URL from preset if needed
-	issuerURL := cfg.IssuerURL
-	if issuerURL == "" {
-		if preset, ok := ProviderPresets[cfg.Provider]; ok {
-			issuerURL = preset.IssuerURL
-		}
 	}
 
 	// Open the client secret before any network call, so a secret that cannot
@@ -853,7 +879,7 @@ func (s *SSOService) getOrCreateOIDCProvider(ctx context.Context, cfg SSOConfig)
 		Scopes:       scopes,
 	}
 
-	cached := &oidcCachedProvider{provider: provider, config: oauthConfig}
+	cached := &oidcCachedProvider{provider: provider, config: oauthConfig, source: source}
 	s.oidcProviders[key] = cached
 	return cached, nil
 }
