@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,7 +46,46 @@ type SSOService struct {
 	// egress is the outbound policy for every tenant-controlled fetch
 	// (OIDC discovery/JWKS/token, SAML metadata); see sso_egress.go (#85).
 	egress *ssoEgress
+
+	// decryptClientSecret opens an SSOConfig.ClientSecret sealed at rest
+	// (SealedClientSecretPrefix). nil means none is configured, and a sealed
+	// secret then fails the login rather than going to the IdP (eden-biz#741).
+	decryptClientSecret ClientSecretDecrypter
 }
+
+// SealedClientSecretPrefix marks an sso_configs.client_secret value that is
+// sealed at rest ("enc:<base64>", the envelope eden-biz's SSO admin API
+// writes). A value with this prefix is never sent to an IdP as it is: it is
+// opened by the service's ClientSecretDecrypter, or the login fails. Any other
+// value is a plaintext secret and is used unchanged (eden-biz#741).
+const SealedClientSecretPrefix = "enc:"
+
+// ClientSecretDecrypter opens a sealed SSOConfig.ClientSecret (one starting
+// with SealedClientSecretPrefix) and returns the plaintext to present to the
+// IdP. It is only called for sealed values. The application that seals the
+// column supplies it, so this package does not hard-code any cipher or key.
+//
+// Its error text is neither logged nor returned by SSOService, because this
+// package cannot vouch that it carries no secret material. A decrypter that
+// wants its failure recorded logs it itself, without the input.
+type ClientSecretDecrypter func(ctx context.Context, stored string) (string, error)
+
+// SSOOption configures an SSOService at construction.
+type SSOOption func(*SSOService)
+
+// WithClientSecretDecrypter sets the decrypter for client secrets sealed at
+// rest. Without it, a sealed secret fails the login with
+// ErrSSOClientSecretUnavailable; plaintext secrets work either way.
+func WithClientSecretDecrypter(d ClientSecretDecrypter) SSOOption {
+	return func(s *SSOService) { s.decryptClientSecret = d }
+}
+
+// ErrSSOClientSecretUnavailable is returned when a company's OIDC client
+// secret is sealed at rest and cannot be opened: no ClientSecretDecrypter is
+// configured, the decrypter failed, or it returned a value that is still
+// sealed. The login fails (HTTP 500, generic body) and nothing is sent to the
+// IdP. The error names neither the secret nor the stored value.
+var ErrSSOClientSecretUnavailable = errors.New("auth: SSO client secret unavailable")
 
 // SetHandoffStore replaces the per-process handoff store.
 //
@@ -61,10 +101,31 @@ func (s *SSOService) SetHandoffStore(store HandoffStore) {
 type oidcCachedProvider struct {
 	provider *gooidc.Provider
 	config   oauth2.Config
+	// source is oidcConfigSource of the stored config this client was built
+	// from; a lookup whose stored config differs rebuilds the client.
+	source [sha256.Size]byte
 }
 
-// NewSSOService creates a new SSO service.
-func NewSSOService(store AuthStore, jwtManager *JWTManager, baseURL string) *SSOService {
+// oidcConfigSource fingerprints the stored SSOConfig fields an OIDC client is
+// built from: the resolved issuer, client id, client secret AS STORED (sealed
+// or not) and extra scopes. Each field is length-prefixed so no two configs
+// share a fingerprint by concatenation. Hashing keeps the cache from holding a
+// second copy of the stored secret.
+func oidcConfigSource(issuerURL string, cfg SSOConfig) [sha256.Size]byte {
+	h := sha256.New()
+	fields := append([]string{issuerURL, cfg.ClientID, cfg.ClientSecret}, cfg.ExtraScopes...)
+	for _, f := range fields {
+		fmt.Fprintf(h, "%d:%s|", len(f), f)
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum
+}
+
+// NewSSOService creates a new SSO service. A deployment whose
+// sso_configs.client_secret values may be sealed at rest passes
+// WithClientSecretDecrypter.
+func NewSSOService(store AuthStore, jwtManager *JWTManager, baseURL string, opts ...SSOOption) *SSOService {
 	svc := &SSOService{
 		store:         store,
 		jwtManager:    jwtManager,
@@ -74,6 +135,9 @@ func NewSSOService(store AuthStore, jwtManager *JWTManager, baseURL string) *SSO
 		egress:        defaultSSOEgress(),
 	}
 	svc.callback = svc.HandleOIDCCallbackWithState
+	for _, opt := range opts {
+		opt(svc)
+	}
 
 	return svc
 }
@@ -756,8 +820,22 @@ func (s *SSOService) issueSSOTokens(ctx context.Context, user User, companyID uu
 func (s *SSOService) getOrCreateOIDCProvider(ctx context.Context, cfg SSOConfig) (*oidcCachedProvider, error) {
 	key := cfg.CompanyID.String() + ":" + cfg.Provider
 
+	// Resolve issuer URL from preset if needed
+	issuerURL := cfg.IssuerURL
+	if issuerURL == "" {
+		if preset, ok := ProviderPresets[cfg.Provider]; ok {
+			issuerURL = preset.IssuerURL
+		}
+	}
+
+	// A cached client is reused only while the stored config it was built
+	// from is unchanged. Keyed on company and provider alone, a secret rotated
+	// through the admin API was never read again: the process kept presenting
+	// the old one until it restarted (#741).
+	source := oidcConfigSource(issuerURL, cfg)
+
 	s.oidcMu.RLock()
-	if cached, ok := s.oidcProviders[key]; ok {
+	if cached, ok := s.oidcProviders[key]; ok && cached.source == source {
 		s.oidcMu.RUnlock()
 		return cached, nil
 	}
@@ -767,16 +845,15 @@ func (s *SSOService) getOrCreateOIDCProvider(ctx context.Context, cfg SSOConfig)
 	defer s.oidcMu.Unlock()
 
 	// Double-check
-	if cached, ok := s.oidcProviders[key]; ok {
+	if cached, ok := s.oidcProviders[key]; ok && cached.source == source {
 		return cached, nil
 	}
 
-	// Resolve issuer URL from preset if needed
-	issuerURL := cfg.IssuerURL
-	if issuerURL == "" {
-		if preset, ok := ProviderPresets[cfg.Provider]; ok {
-			issuerURL = preset.IssuerURL
-		}
+	// Open the client secret before any network call, so a secret that cannot
+	// be opened fails the login here and nothing reaches the IdP (#741).
+	clientSecret, err := s.openClientSecret(ctx, cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	// issuerURL is tenant-controlled: check it before any DNS, then discover
@@ -796,15 +873,55 @@ func (s *SSOService) getOrCreateOIDCProvider(ctx context.Context, cfg SSOConfig)
 
 	oauthConfig := oauth2.Config{
 		ClientID:     cfg.ClientID,
-		ClientSecret: cfg.ClientSecret,
+		ClientSecret: clientSecret,
 		Endpoint:     provider.Endpoint(),
 		RedirectURL:  s.baseURL + "/auth/oidc/callback",
 		Scopes:       scopes,
 	}
 
-	cached := &oidcCachedProvider{provider: provider, config: oauthConfig}
+	cached := &oidcCachedProvider{provider: provider, config: oauthConfig, source: source}
 	s.oidcProviders[key] = cached
 	return cached, nil
+}
+
+// openClientSecret returns the client secret to present to cfg's IdP. A
+// plaintext stored value is returned unchanged. A sealed one
+// (SealedClientSecretPrefix) is opened with the configured decrypter; if there
+// is none, it fails, or what it returns is still sealed, the result is
+// ErrSSOClientSecretUnavailable, so ciphertext is never sent to an IdP
+// (eden-biz#741).
+//
+// Neither the stored value, the plaintext nor the decrypter's error text is
+// logged or put in the returned error: the log line names the company, the
+// provider and the reason, which is what an operator needs to find a missing
+// or wrong key.
+func (s *SSOService) openClientSecret(ctx context.Context, cfg SSOConfig) (string, error) {
+	stored := cfg.ClientSecret
+	if !strings.HasPrefix(stored, SealedClientSecretPrefix) {
+		return stored, nil
+	}
+
+	reason := ""
+	plain := ""
+	if s.decryptClientSecret == nil {
+		reason = "sealed at rest and no decrypter is configured"
+	} else {
+		opened, err := s.decryptClientSecret(ctx, stored)
+		switch {
+		case err != nil:
+			reason = "decrypting the sealed secret failed"
+		case strings.HasPrefix(opened, SealedClientSecretPrefix):
+			reason = "the decrypter returned a value that is still sealed"
+		default:
+			plain = opened
+		}
+	}
+	if reason != "" {
+		slog.ErrorContext(ctx, "SSO client secret unavailable; the login fails and nothing is sent to the IdP",
+			"company_id", cfg.CompanyID, "provider", cfg.Provider, "reason", reason)
+		return "", fmt.Errorf("%w: %s", ErrSSOClientSecretUnavailable, reason)
+	}
+	return plain, nil
 }
 
 // maxSAMLMetadataBytes bounds an IdP metadata document fetched from a
