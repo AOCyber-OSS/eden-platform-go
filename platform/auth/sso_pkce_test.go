@@ -216,6 +216,14 @@ func (op *fakePKCEOP) presented() []string {
 	return append([]string(nil), op.presentedSecrets...)
 }
 
+// tokenCalls returns how many requests /token has received, whatever they
+// carried. presented() can miss a call that sent no secret at all.
+func (op *fakePKCEOP) tokenCalls() int {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	return op.tokenCallCount
+}
+
 // signIDToken issues a minimal RS256 ID token with aud == op.clientID (the
 // SSOService id_token verifier rejects a mismatched aud). Hand-rolled JWS so
 // no JWT lib enters the test.

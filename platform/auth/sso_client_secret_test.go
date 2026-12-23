@@ -23,6 +23,11 @@ package auth_test
 //   - a decrypt failure fails the same way; the decrypter's own error text
 //     (which may quote its input) is not passed on
 //   - a decrypter that returns a still-sealed value is refused
+//   - a decrypter that returns an empty secret with no error is refused the
+//     same way, and the IdP token endpoint is never called
+//   - an empty stored secret (no prefix) is refused too: this service is a
+//     confidential client, so "" is a missing secret, not a public client,
+//     and oauth2 would otherwise send the IdP an empty password
 //   - wrong tenant: A's login opens and sends only A's secret, whichever
 //     tenant logged in first, and a state re-pointed at B is a 400 that opens
 //     nothing
@@ -342,6 +347,9 @@ func TestSSOClientSecret_DecryptFailureFailsClosed(t *testing.T) {
 		"still sealed after opening": func(stored string) (string, error) {
 			return stored, nil
 		},
+		"empty after opening": func(string) (string, error) {
+			return "", nil
+		},
 		"wrong key": func(stored string) (string, error) {
 			other := []byte("a-different-32-byte-fixture-key!")
 			enc, err := encryption.New(other, other)
@@ -374,8 +382,51 @@ func TestSSOClientSecret_DecryptFailureFailsClosed(t *testing.T) {
 			rec := w.callback(w.stateFromAnotherReplica(a))
 			assertGenericFailure(t, rec)
 			assertNeverPresented(t, a.IdP, "the sealed ciphertext", a.Stored)
+			if n := a.IdP.tokenCalls(); n != 0 {
+				t.Errorf("the IdP token endpoint was called %d time(s), want none", n)
+			}
 			if strings.Contains(logs.String(), a.Stored) {
 				t.Errorf("SECURITY (#741): a log line quotes the ciphertext")
+			}
+		})
+	}
+}
+
+// 4b. An empty stored secret (no prefix) is not a public client: SSOService is
+// a server-side confidential client, PKCE here is additive, and every writer of
+// an OIDC row (eden-biz's admin API, ensure-aocyber-sso) refuses an empty
+// secret. Left alone, oauth2 sends the IdP an empty Basic password and then
+// retries with no secret, so the login fails closed before discovery instead.
+func TestSSOClientSecret_EmptyStoredSecretFailsClosed(t *testing.T) {
+	for _, withDecrypter := range []bool{true, false} {
+		t.Run(fmt.Sprintf("decrypter=%v", withDecrypter), func(t *testing.T) {
+			w := newSealedWorld(t, withDecrypter)
+			// The fake IdP accepts any secret (requiredSecret ""), so a login
+			// that gets through to /token signs in: the refusal must be ours.
+			a := w.addTenant("tenant-a", "", false)
+			a.IdP.email = "person@" + a.Slug + ".example"
+			a.IdP.name = "Person"
+
+			_, _, err := w.svc.InitiateOIDC(context.Background(), a.ID, "oidc", "json")
+			if !errors.Is(err, auth.ErrSSOClientSecretUnavailable) {
+				t.Errorf("InitiateOIDC err = %v, want ErrSSOClientSecretUnavailable", err)
+			}
+
+			// The callback path on its own: a login started while the row
+			// still held a secret, finished after the secret was cleared.
+			w.writeSecret(a, "row-held-a-secret-when-the-login-started")
+			_, state, err := w.svc.InitiateOIDC(context.Background(), a.ID, "oidc", "json")
+			if err != nil {
+				t.Fatalf("InitiateOIDC with a secret stored: %v", err)
+			}
+			w.writeSecret(a, "")
+			assertGenericFailure(t, w.callback(state))
+
+			if n := a.IdP.tokenCalls(); n != 0 {
+				t.Errorf("the IdP token endpoint was called %d time(s), want none", n)
+			}
+			if calls := w.dec.calls(); len(calls) != 0 {
+				t.Errorf("decrypter was consulted for an empty secret: %d call(s)", len(calls))
 			}
 		})
 	}

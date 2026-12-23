@@ -57,13 +57,19 @@ type SSOService struct {
 // sealed at rest ("enc:<base64>", the envelope eden-biz's SSO admin API
 // writes). A value with this prefix is never sent to an IdP as it is: it is
 // opened by the service's ClientSecretDecrypter, or the login fails. Any other
-// value is a plaintext secret and is used unchanged (eden-biz#741).
+// non-empty value is a plaintext secret and is used unchanged (eden-biz#741).
+//
+// The prefix alone decides, so a genuine plaintext secret that begins with
+// "enc:" is treated as sealed: the decrypter cannot open it and the login
+// fails closed. That is accepted, because IdP-issued client secrets do not use
+// this prefix, and admins should not enter such a value.
 const SealedClientSecretPrefix = "enc:"
 
 // ClientSecretDecrypter opens a sealed SSOConfig.ClientSecret (one starting
 // with SealedClientSecretPrefix) and returns the plaintext to present to the
 // IdP. It is only called for sealed values. The application that seals the
 // column supplies it, so this package does not hard-code any cipher or key.
+// An empty result with no error is treated as a failure, not as a secret.
 //
 // Its error text is neither logged nor returned by SSOService, because this
 // package cannot vouch that it carries no secret material. A decrypter that
@@ -81,10 +87,11 @@ func WithClientSecretDecrypter(d ClientSecretDecrypter) SSOOption {
 }
 
 // ErrSSOClientSecretUnavailable is returned when a company's OIDC client
-// secret is sealed at rest and cannot be opened: no ClientSecretDecrypter is
-// configured, the decrypter failed, or it returned a value that is still
-// sealed. The login fails (HTTP 500, generic body) and nothing is sent to the
-// IdP. The error names neither the secret nor the stored value.
+// secret is missing or cannot be opened: none is stored, or it is sealed at
+// rest and no ClientSecretDecrypter is configured, the decrypter failed, or it
+// returned a value that is empty or still sealed. The login fails (HTTP 500,
+// generic body) and nothing is sent to the IdP. The error names neither the
+// secret nor the stored value.
 var ErrSSOClientSecretUnavailable = errors.New("auth: SSO client secret unavailable")
 
 // SetHandoffStore replaces the per-process handoff store.
@@ -885,11 +892,17 @@ func (s *SSOService) getOrCreateOIDCProvider(ctx context.Context, cfg SSOConfig)
 }
 
 // openClientSecret returns the client secret to present to cfg's IdP. A
-// plaintext stored value is returned unchanged. A sealed one
+// non-empty plaintext stored value is returned unchanged. A sealed one
 // (SealedClientSecretPrefix) is opened with the configured decrypter; if there
-// is none, it fails, or what it returns is still sealed, the result is
-// ErrSSOClientSecretUnavailable, so ciphertext is never sent to an IdP
+// is none, it fails, or what it returns is empty or still sealed, the result
+// is ErrSSOClientSecretUnavailable, so ciphertext is never sent to an IdP
 // (eden-biz#741).
+//
+// An empty stored value fails the same way. This service is a server-side
+// confidential client (PKCE is added on top, not in place of the secret), and
+// with an empty secret oauth2 sends the IdP an empty Basic password and then
+// retries with none, which no confidential-client IdP accepts. SAML rows
+// leave the column empty, but they never reach this function.
 //
 // Neither the stored value, the plaintext nor the decrypter's error text is
 // logged or put in the returned error: the log line names the company, the
@@ -897,19 +910,24 @@ func (s *SSOService) getOrCreateOIDCProvider(ctx context.Context, cfg SSOConfig)
 // or wrong key.
 func (s *SSOService) openClientSecret(ctx context.Context, cfg SSOConfig) (string, error) {
 	stored := cfg.ClientSecret
-	if !strings.HasPrefix(stored, SealedClientSecretPrefix) {
+	if stored != "" && !strings.HasPrefix(stored, SealedClientSecretPrefix) {
 		return stored, nil
 	}
 
 	reason := ""
 	plain := ""
-	if s.decryptClientSecret == nil {
+	switch {
+	case stored == "":
+		reason = "no client secret is stored"
+	case s.decryptClientSecret == nil:
 		reason = "sealed at rest and no decrypter is configured"
-	} else {
+	default:
 		opened, err := s.decryptClientSecret(ctx, stored)
 		switch {
 		case err != nil:
 			reason = "decrypting the sealed secret failed"
+		case opened == "":
+			reason = "the decrypter returned an empty secret"
 		case strings.HasPrefix(opened, SealedClientSecretPrefix):
 			reason = "the decrypter returned a value that is still sealed"
 		default:
