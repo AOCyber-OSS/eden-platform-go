@@ -214,6 +214,9 @@ type JWTConfig struct {
 // rotated on use) need the window; it is set a few weeks out so a module bump
 // that ships late still lets pre-#80 sessions rotate onto typed tokens. After
 // it the legacy path is dead code and should be deleted.
+//
+// The date has passed. An app upgrading from v0.1.x must set its own cutoff or
+// its users are signed out; see "Upgrading from v0.1.x" in README.md.
 var DefaultLegacyUntypedCutoff = time.Date(2026, time.December, 15, 0, 0, 0, 0, time.UTC)
 
 // DefaultJWTConfig returns sensible defaults.

@@ -60,6 +60,29 @@ If you're still calling `aodex-go/internal/auth.*` directly, switch to
 `go.aocyber.ai/eden-platform-go/platform/auth` (or one of the
 sub-packages above) at your earliest convenience.
 
+## Upgrading from v0.1.x: set the untyped-token cutoff
+
+Since v0.2.0 every token carries a `token_use` claim, and a token without one is
+refused after `DefaultLegacyUntypedCutoff` (2026-12-15). That date has passed. An
+app that issues its own tokens and goes from v0.1.x straight to a current version
+therefore **signs out every user with an existing session**, unless it opens the
+window for its own rollout:
+
+```go
+cfg := auth.JWTConfig{ /* ... */ }
+if err := auth.ApplyLegacyUntypedEnv(&cfg, os.Getenv); err != nil {
+    log.Fatal(err)
+}
+```
+
+Set `EDEN_JWT_LEGACY_UNTYPED_CUTOFF` (RFC 3339) to the rollout date plus the
+app's refresh-token lifetime (7 days by default), and remove it afterwards. The
+default stays in the past on purpose: moving it would accept untyped tokens again
+in every app that has already upgraded.
+
+An app that only verifies tokens issued elsewhere through `platform/oidcrp` or
+`platform/rpauth` needs nothing here.
+
 ## Household-aware claims (Obj 24a)
 
 `platform/auth.Claims` hosts two orthogonal identity axes:
